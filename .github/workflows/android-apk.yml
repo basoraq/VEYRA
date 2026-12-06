@@ -26,7 +26,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Detect Android application module
         id: detect_module
@@ -36,19 +36,29 @@ jobs:
             echo "::error::Bu depo bir Gradle projesi değil (settings.gradle(.kts) bulunamadı)."
             exit 1
           fi
-          MODULE_BUILD_FILE=$(grep -rlE "com\.android\.application|libs\.plugins\.android\.application" --include="build.gradle*" --exclude-dir=".gradle" --exclude-dir="build" . | while IFS= read -r f; do
+          if [ ! -f "gradlew" ]; then
+            echo "::error::Gradle Wrapper (gradlew) proje kök dizininde bulunamadı."
+            exit 1
+          fi
+
+          MODULE_BUILD_FILE=""
+          CANDIDATE_FILES=$(find . -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -not -path "./.gradle/*" -not -path "*/build/*" | sort)
+          for f in $CANDIDATE_FILES; do
             if [ "$f" = "./build.gradle.kts" ] || [ "$f" = "./build.gradle" ]; then
               continue
             fi
-            if ! grep -qE "apply[[:space:]]+false|apply[[:space:]]*\([[:space:]]*false[[:space:]]*\)" "$f"; then
-              echo "$f"
+            if grep -qE "com\.android\.application|libs\.plugins\.android\.application" "$f" && \
+               ! grep -qE "apply[[:space:]]+false|apply[[:space:]]*\([[:space:]]*false[[:space:]]*\)" "$f"; then
+              MODULE_BUILD_FILE="$f"
               break
             fi
-          done)
+          done
+
           if [ -z "$MODULE_BUILD_FILE" ]; then
             echo "::error::Android uygulama modülü (com.android.application) tespit edilemedi."
             exit 1
           fi
+
           MODULE_DIR=$(dirname "$MODULE_BUILD_FILE" | sed 's|^\./||')
           echo "module_dir=$MODULE_DIR" >> "$GITHUB_OUTPUT"
           echo "gradle_module=:$MODULE_DIR" >> "$GITHUB_OUTPUT"
@@ -63,27 +73,50 @@ jobs:
           if [ -f "$TARGET_PATH" ]; then
             echo "Mevcut $TARGET_PATH kullanılıyor."
           elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n' | base64 -d > "$TARGET_PATH"
-            if [ ! -s "$TARGET_PATH" ]; then
-              echo "::error::GOOGLE_SERVICES_JSON_BASE64 çözümlenemedi veya boş dosya üretti."
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > "$TARGET_PATH"
+            if [ ! -s "$TARGET_PATH" ] || ! python3 -c "import json, sys; json.load(open(sys.argv[1]))" "$TARGET_PATH" >/dev/null 2>&1; then
+              rm -f "$TARGET_PATH"
+              echo "::error::GOOGLE_SERVICES_JSON_BASE64 geçerli bir JSON dosyasına çözümlenemedi."
               exit 1
             fi
-            echo "$TARGET_PATH Secret üzerinden oluşturuldu."
+            echo "$TARGET_PATH Secret üzerinden doğrulandı ve oluşturuldu."
           else
             echo "::error::Firebase yapılandırması eksik: $TARGET_PATH dosyası repoda yok ve GOOGLE_SERVICES_JSON_BASE64 Secret'ı tanımlanmamış."
+            {
+              echo "### Firebase Yapılandırması Eksik"
+              echo "- \`$TARGET_PATH\` dosyası GitHub deposunda bulunamadı."
+              echo "- \`GOOGLE_SERVICES_JSON_BASE64\` GitHub Secret'ı da tanımlı değil."
+              echo "- Çözüm: \`$TARGET_PATH\` dosyasını repoya dahil edin veya \`base64 -w 0 $TARGET_PATH\` çıktısını \`GOOGLE_SERVICES_JSON_BASE64\` Secret'ı olarak ekleyin."
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
 
       - name: Prepare Debug Keystore (Independent of Release Secrets)
         run: |
           set -euo pipefail
+          KEYSTORE_OK=false
           if [ -f "debug.keystore" ]; then
-            echo "Mevcut debug.keystore kullanılıyor."
+            if keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+              KEYSTORE_OK=true
+              echo "Mevcut debug.keystore doğrulandı."
+            fi
           elif [ -f "debug.keystore.base64" ]; then
-            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
-            echo "debug.keystore, debug.keystore.base64 dosyasından oluşturuldu."
-          else
-            keytool -genkeypair -v \
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || true
+            if [ -s "debug.keystore" ] && keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
+              KEYSTORE_OK=true
+              echo "debug.keystore, debug.keystore.base64 dosyasından oluşturuldu."
+            fi
+          fi
+
+          if [ "$KEYSTORE_OK" = "false" ]; then
+            rm -f debug.keystore
+            keytool -genkeypair \
               -keystore debug.keystore \
               -storepass android \
               -alias androiddebugkey \
@@ -95,14 +128,17 @@ jobs:
             echo "Standart debug.keystore oluşturuldu."
           fi
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
+      - name: Accept Android SDK Licenses
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Setup Gradle & Cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
@@ -135,7 +171,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: VEYRA-APK
           path: ${{ steps.locate_apk.outputs.apk_path }}
@@ -144,7 +180,7 @@ jobs:
 
       - name: Collect Failure Diagnostics & Reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: VEYRA-Build-Error-Reports
           path: |
@@ -162,7 +198,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Detect Android application module
         id: detect_module
@@ -172,19 +208,29 @@ jobs:
             echo "::error::Bu depo bir Gradle projesi değil (settings.gradle(.kts) bulunamadı)."
             exit 1
           fi
-          MODULE_BUILD_FILE=$(grep -rlE "com\.android\.application|libs\.plugins\.android\.application" --include="build.gradle*" --exclude-dir=".gradle" --exclude-dir="build" . | while IFS= read -r f; do
+          if [ ! -f "gradlew" ]; then
+            echo "::error::Gradle Wrapper (gradlew) proje kök dizininde bulunamadı."
+            exit 1
+          fi
+
+          MODULE_BUILD_FILE=""
+          CANDIDATE_FILES=$(find . -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -not -path "./.gradle/*" -not -path "*/build/*" | sort)
+          for f in $CANDIDATE_FILES; do
             if [ "$f" = "./build.gradle.kts" ] || [ "$f" = "./build.gradle" ]; then
               continue
             fi
-            if ! grep -qE "apply[[:space:]]+false|apply[[:space:]]*\([[:space:]]*false[[:space:]]*\)" "$f"; then
-              echo "$f"
+            if grep -qE "com\.android\.application|libs\.plugins\.android\.application" "$f" && \
+               ! grep -qE "apply[[:space:]]+false|apply[[:space:]]*\([[:space:]]*false[[:space:]]*\)" "$f"; then
+              MODULE_BUILD_FILE="$f"
               break
             fi
-          done)
+          done
+
           if [ -z "$MODULE_BUILD_FILE" ]; then
             echo "::error::Android uygulama modülü (com.android.application) tespit edilemedi."
             exit 1
           fi
+
           MODULE_DIR=$(dirname "$MODULE_BUILD_FILE" | sed 's|^\./||')
           echo "module_dir=$MODULE_DIR" >> "$GITHUB_OUTPUT"
           echo "gradle_module=:$MODULE_DIR" >> "$GITHUB_OUTPUT"
@@ -222,9 +268,10 @@ jobs:
           if [ -f "$TARGET_PATH" ]; then
             echo "Mevcut $TARGET_PATH kullanılıyor."
           elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n' | base64 -d > "$TARGET_PATH"
-            if [ ! -s "$TARGET_PATH" ]; then
-              echo "::error::GOOGLE_SERVICES_JSON_BASE64 çözümlenemedi."
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > "$TARGET_PATH"
+            if [ ! -s "$TARGET_PATH" ] || ! python3 -c "import json, sys; json.load(open(sys.argv[1]))" "$TARGET_PATH" >/dev/null 2>&1; then
+              rm -f "$TARGET_PATH"
+              echo "::error::GOOGLE_SERVICES_JSON_BASE64 geçerli bir JSON dosyasına çözümlenemedi."
               exit 1
             fi
           else
@@ -233,13 +280,22 @@ jobs:
           fi
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
+      - name: Accept Android SDK Licenses
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+
       - name: Setup Gradle & Cache
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
 
       - name: Prepare Release Keystore & Compute Version
         id: release_meta
@@ -249,7 +305,7 @@ jobs:
         run: |
           set -euo pipefail
           KEYSTORE_PATH="${{ runner.temp }}/veyra-upload-key.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > "$KEYSTORE_PATH"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
           if [ ! -s "$KEYSTORE_PATH" ]; then
             echo "::error::ANDROID_KEYSTORE_BASE64 geçerli bir keystore dosyasına çözümlenemedi."
             exit 1
@@ -321,7 +377,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Release APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: VEYRA-APK
           path: ${{ steps.release_apk.outputs.apk_path }}
@@ -329,7 +385,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: VEYRA ${{ github.ref_name }}
           files: ${{ steps.release_apk.outputs.apk_path }}
@@ -349,7 +405,7 @@ jobs:
 
       - name: Collect Failure Diagnostics & Reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: VEYRA-Release-Error-Reports
           path: |
