@@ -1,0 +1,6 @@
+{
+  "name": "VEYRA",
+  "description": "Personal entertainment intelligence — personalized movie and TV discovery powered by Firebase, TMDB, and Gemini AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

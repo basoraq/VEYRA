@@ -1,0 +1,250 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStringList(val, maxItems) {
+      return val is list && val.size() <= maxItems && (val.size() == 0 || val[0] is string);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.displayName is string && data.displayName.size() <= 100 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             data.onboardingCompleted is bool &&
+             isStringList(data.movieGenres, 20) &&
+             isStringList(data.seriesGenres, 20) &&
+             data.twistPreference in ['LOW', 'BALANCED', 'HIGH'] &&
+             data.realismPreference in ['REALISTIC', 'BALANCED', 'FANTASTIC'] &&
+             data.pacingPreference in ['SLOW_BURN', 'BALANCED', 'FAST_PACED'] &&
+             isStringList(data.favoriteActors, 30) &&
+             isStringList(data.favoriteDirectors, 30) &&
+             data.ageRatingPreference in ['GENERAL', 'AGE_13', 'AGE_16', 'UNRESTRICTED'] &&
+             isStringList(data.selectedPlatforms, 20) &&
+             isStringList(data.rejectionReasons, 40) &&
+             data.notificationsEnabled is bool &&
+             data.dailyPickNotifications is bool &&
+             data.newSeasonNotifications is bool;
+    }
+
+    function isValidLibraryEntry(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.mediaId is string && data.mediaId.size() >= 1 && data.mediaId.size() <= 64 &&
+             data.mediaType in ['MOVIE', 'TV'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+             (!('posterUrl' in data) || (data.posterUrl is string && data.posterUrl.size() <= 600)) &&
+             (!('backdropUrl' in data) || (data.backdropUrl is string && data.backdropUrl.size() <= 600)) &&
+             data.releaseYear is int && data.releaseYear >= 0 && data.releaseYear <= 2100 &&
+             data.voteAverage is number && data.voteAverage >= 0 && data.voteAverage <= 10 &&
+             data.runtimeMinutes is int && data.runtimeMinutes >= 0 && data.runtimeMinutes <= 2000 &&
+             isStringList(data.genres, 15) &&
+             isStringList(data.actors, 20) &&
+             isStringList(data.directors, 10) &&
+             data.watchStatus in ['NONE', 'WATCHLIST', 'WATCHING', 'WATCHED', 'DROPPED'] &&
+             data.favorite is bool &&
+             data.reaction in ['NONE', 'LIKE', 'DISLIKE'] &&
+             data.userRating is int && data.userRating >= 0 && data.userRating <= 10 &&
+             data.watchedSeasons is int && data.watchedSeasons >= 0 && data.watchedSeasons <= 100 &&
+             data.watchedEpisodes is int && data.watchedEpisodes >= 0 && data.watchedEpisodes <= 5000 &&
+             data.totalSeasons is int && data.totalSeasons >= 0 && data.totalSeasons <= 100 &&
+             data.totalEpisodes is int && data.totalEpisodes >= 0 && data.totalEpisodes <= 5000 &&
+             data.lastWatchedSeason is int && data.lastWatchedSeason >= 0 && data.lastWatchedSeason <= 100 &&
+             data.lastWatchedEpisode is int && data.lastWatchedEpisode >= 0 && data.lastWatchedEpisode <= 500 &&
+             isStringList(data.watchedEpisodeKeys, 500) &&
+             (!('source' in data) || (data.source is string && data.source.size() <= 60)) &&
+             (!('watchedAt' in data) || (data.watchedAt is timestamp && data.watchedAt <= request.time));
+    }
+
+    function isValidAiChatRecord(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.role in ['USER', 'MODEL'] &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 16000 &&
+             (!('suggestedActionJson' in data) || (data.suggestedActionJson is string && data.suggestedActionJson.size() <= 4000)) &&
+             data.actionStatus in ['NONE', 'PENDING', 'APPROVED', 'DISMISSED'];
+    }
+
+    function isValidSmartNotification(data, userId) {
+      return data.userId is string && data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 1000 &&
+             data.category in ['GENRE_MATCH', 'WATCHLIST_UPDATE', 'NEW_SEASON', 'DAILY_PICK'] &&
+             (!('mediaId' in data) || (data.mediaId is string && data.mediaId.size() <= 64)) &&
+             (!('mediaType' in data) || (data.mediaType is string && data.mediaType.size() <= 16)) &&
+             data.read is bool;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'displayName', 'onboardingCompleted',
+                         'movieGenres', 'seriesGenres', 'twistPreference',
+                         'realismPreference', 'pacingPreference', 'favoriteActors',
+                         'favoriteDirectors', 'ageRatingPreference', 'selectedPlatforms',
+                         'rejectionReasons', 'notificationsEnabled',
+                         'dailyPickNotifications', 'newSeasonNotifications',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'email', 'photoUrl', 'onboardingCompleted',
+                         'movieGenres', 'seriesGenres', 'twistPreference',
+                         'realismPreference', 'pacingPreference', 'favoriteActors',
+                         'favoriteDirectors', 'ageRatingPreference', 'selectedPlatforms',
+                         'rejectionReasons', 'notificationsEnabled',
+                         'dailyPickNotifications', 'newSeasonNotifications',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'email', 'photoUrl', 'onboardingCompleted',
+                         'movieGenres', 'seriesGenres', 'twistPreference',
+                         'realismPreference', 'pacingPreference', 'favoriteActors',
+                         'favoriteDirectors', 'ageRatingPreference', 'selectedPlatforms',
+                         'rejectionReasons', 'notificationsEnabled',
+                         'dailyPickNotifications', 'newSeasonNotifications',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /library/{mediaKey} {
+        allow get: if isOwner(userId) && isValidId(mediaKey);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(mediaKey) &&
+                         incoming().keys().hasAll([
+                           'userId', 'mediaId', 'mediaType', 'title',
+                           'releaseYear', 'voteAverage', 'runtimeMinutes',
+                           'genres', 'actors', 'directors', 'watchStatus',
+                           'favorite', 'reaction', 'userRating',
+                           'watchedSeasons', 'watchedEpisodes', 'totalSeasons', 'totalEpisodes',
+                           'lastWatchedSeason', 'lastWatchedEpisode', 'watchedEpisodeKeys',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'mediaId', 'mediaType', 'title',
+                           'posterUrl', 'backdropUrl', 'releaseYear', 'voteAverage', 'runtimeMinutes',
+                           'genres', 'actors', 'directors', 'watchStatus',
+                           'favorite', 'reaction', 'userRating',
+                           'watchedSeasons', 'watchedEpisodes', 'totalSeasons', 'totalEpisodes',
+                           'lastWatchedSeason', 'lastWatchedEpisode', 'watchedEpisodeKeys',
+                           'source', 'watchedAt', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidLibraryEntry(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(mediaKey) &&
+                         isValidLibraryEntry(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().mediaId == existing().mediaId &&
+                         incoming().mediaType == existing().mediaType &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'posterUrl', 'backdropUrl', 'releaseYear',
+                           'voteAverage', 'runtimeMinutes', 'genres', 'actors', 'directors',
+                           'watchStatus', 'favorite', 'reaction', 'userRating',
+                           'watchedSeasons', 'watchedEpisodes', 'totalSeasons', 'totalEpisodes',
+                           'lastWatchedSeason', 'lastWatchedEpisode', 'watchedEpisodeKeys',
+                           'source', 'watchedAt', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(mediaKey);
+      }
+
+      match /ai_chats/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(messageId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'role', 'text', 'actionStatus', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'role', 'text', 'suggestedActionJson', 'actionStatus', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidAiChatRecord(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(messageId) &&
+                         isValidAiChatRecord(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().role == existing().role &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['actionStatus', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(messageId);
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isOwner(userId) && isValidId(notificationId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(notificationId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'body', 'category', 'read', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'body', 'category', 'mediaId', 'mediaType', 'read', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().createdAt is timestamp && incoming().createdAt <= request.time &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         isValidSmartNotification(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(notificationId) &&
+                         isValidSmartNotification(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(notificationId);
+      }
+    }
+  }
+}

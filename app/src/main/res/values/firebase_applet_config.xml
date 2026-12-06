@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-veyra-12ecf950-21e7-4e5d-bab9-11d10bfe64ed</string>
+    <string name="recaptcha_site_key" translatable="false">6LeAa0AuAAAAAF6CLkUq0XnM8TTHpj3TjRwhs_3_</string>
+</resources>
