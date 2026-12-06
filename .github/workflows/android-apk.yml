@@ -1,0 +1,359 @@
+name: VEYRA Android APK & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-debug:
+    name: Debug APK & Tests
+    runs-on: ubuntu-latest
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android application module
+        id: detect_module
+        run: |
+          set -euo pipefail
+          if [ ! -f "settings.gradle.kts" ] && [ ! -f "settings.gradle" ]; then
+            echo "::error::Bu depo bir Gradle projesi değil (settings.gradle(.kts) bulunamadı)."
+            exit 1
+          fi
+          MODULE_BUILD_FILE=$(grep -rlE "com\.android\.application|libs\.plugins\.android\.application" --include="build.gradle*" --exclude-dir=".gradle" --exclude-dir="build" . | while IFS= read -r f; do
+            if [ "$f" = "./build.gradle.kts" ] || [ "$f" = "./build.gradle" ]; then
+              continue
+            fi
+            if ! grep -qE "apply[[:space:]]+false|apply[[:space:]]*\([[:space:]]*false[[:space:]]*\)" "$f"; then
+              echo "$f"
+              break
+            fi
+          done)
+          if [ -z "$MODULE_BUILD_FILE" ]; then
+            echo "::error::Android uygulama modülü (com.android.application) tespit edilemedi."
+            exit 1
+          fi
+          MODULE_DIR=$(dirname "$MODULE_BUILD_FILE" | sed 's|^\./||')
+          echo "module_dir=$MODULE_DIR" >> "$GITHUB_OUTPUT"
+          echo "gradle_module=:$MODULE_DIR" >> "$GITHUB_OUTPUT"
+          echo "Tespit edilen Android modülü: :$MODULE_DIR ($MODULE_BUILD_FILE)"
+
+      - name: Prepare Firebase google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          TARGET_PATH="${{ steps.detect_module.outputs.module_dir }}/google-services.json"
+          if [ -f "$TARGET_PATH" ]; then
+            echo "Mevcut $TARGET_PATH kullanılıyor."
+          elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n' | base64 -d > "$TARGET_PATH"
+            if [ ! -s "$TARGET_PATH" ]; then
+              echo "::error::GOOGLE_SERVICES_JSON_BASE64 çözümlenemedi veya boş dosya üretti."
+              exit 1
+            fi
+            echo "$TARGET_PATH Secret üzerinden oluşturuldu."
+          else
+            echo "::error::Firebase yapılandırması eksik: $TARGET_PATH dosyası repoda yok ve GOOGLE_SERVICES_JSON_BASE64 Secret'ı tanımlanmamış."
+            exit 1
+          fi
+
+      - name: Prepare Debug Keystore (Independent of Release Secrets)
+        run: |
+          set -euo pipefail
+          if [ -f "debug.keystore" ]; then
+            echo "Mevcut debug.keystore kullanılıyor."
+          elif [ -f "debug.keystore.base64" ]; then
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+            echo "debug.keystore, debug.keystore.base64 dosyasından oluşturuldu."
+          else
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+            echo "Standart debug.keystore oluşturuldu."
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Unit & Robolectric Tests
+        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:testDebugUnitTest" --stacktrace
+
+      - name: Build Debug APK
+        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:assembleDebug" --stacktrace
+
+      - name: Locate & Verify Debug APK
+        id: locate_apk
+        run: |
+          set -euo pipefail
+          MODULE_DIR="${{ steps.detect_module.outputs.module_dir }}"
+          APK_PATH=$(find "${MODULE_DIR}/build/outputs/apk/debug" -maxdepth 2 -name "*.apk" | head -n 1 || true)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error::Debug APK çıktısı ${MODULE_DIR}/build/outputs/apk/debug altında bulunamadı."
+            exit 1
+          fi
+          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "Debug APK hazır: $APK_PATH"
+          {
+            echo "### VEYRA Debug APK Derlemesi Başarılı"
+            echo "- **Modül:** \`${{ steps.detect_module.outputs.gradle_module }}\`"
+            echo "- **APK Yolu:** \`$APK_PATH\`"
+            echo "- **SHA-256:** \`$SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VEYRA-APK
+          path: ${{ steps.locate_apk.outputs.apk_path }}
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Collect Failure Diagnostics & Reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VEYRA-Build-Error-Reports
+          path: |
+            ${{ steps.detect_module.outputs.module_dir }}/build/reports
+            build/reports
+          retention-days: 7
+          if-no-files-found: ignore
+
+  release:
+    name: Signed Release APK & GitHub Release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android application module
+        id: detect_module
+        run: |
+          set -euo pipefail
+          if [ ! -f "settings.gradle.kts" ] && [ ! -f "settings.gradle" ]; then
+            echo "::error::Bu depo bir Gradle projesi değil (settings.gradle(.kts) bulunamadı)."
+            exit 1
+          fi
+          MODULE_BUILD_FILE=$(grep -rlE "com\.android\.application|libs\.plugins\.android\.application" --include="build.gradle*" --exclude-dir=".gradle" --exclude-dir="build" . | while IFS= read -r f; do
+            if [ "$f" = "./build.gradle.kts" ] || [ "$f" = "./build.gradle" ]; then
+              continue
+            fi
+            if ! grep -qE "apply[[:space:]]+false|apply[[:space:]]*\([[:space:]]*false[[:space:]]*\)" "$f"; then
+              echo "$f"
+              break
+            fi
+          done)
+          if [ -z "$MODULE_BUILD_FILE" ]; then
+            echo "::error::Android uygulama modülü (com.android.application) tespit edilemedi."
+            exit 1
+          fi
+          MODULE_DIR=$(dirname "$MODULE_BUILD_FILE" | sed 's|^\./||')
+          echo "module_dir=$MODULE_DIR" >> "$GITHUB_OUTPUT"
+          echo "gradle_module=:$MODULE_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Required Release Signing Secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] && MISSING+=("ANDROID_KEYSTORE_BASE64")
+          [ -z "${ANDROID_STORE_PASSWORD:-}" ] && MISSING+=("ANDROID_STORE_PASSWORD")
+          [ -z "${ANDROID_KEY_PASSWORD:-}" ] && MISSING+=("ANDROID_KEY_PASSWORD")
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "::error::Release APK imzalanamıyor — eksik GitHub Secrets: ${MISSING[*]}"
+            echo "::error::Sahte veya debug imzalı APK üretilmedi. Lütfen eksik Secret değerlerini GitHub Settings -> Secrets and variables -> Actions altına ekleyin."
+            {
+              echo "### Release Derlemesi Durduruldu (Eksik İmzalama Secret'ları)"
+              echo "Aşağıdaki zorunlu GitHub Secrets tanımlı olmadığı için sahte imzalı APK üretilmedi:"
+              for s in "${MISSING[@]}"; do
+                echo "- \`$s\`"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Prepare Firebase google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          TARGET_PATH="${{ steps.detect_module.outputs.module_dir }}/google-services.json"
+          if [ -f "$TARGET_PATH" ]; then
+            echo "Mevcut $TARGET_PATH kullanılıyor."
+          elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n' | base64 -d > "$TARGET_PATH"
+            if [ ! -s "$TARGET_PATH" ]; then
+              echo "::error::GOOGLE_SERVICES_JSON_BASE64 çözümlenemedi."
+              exit 1
+            fi
+          else
+            echo "::error::Firebase yapılandırması eksik: $TARGET_PATH dosyası yok ve GOOGLE_SERVICES_JSON_BASE64 tanımlanmamış."
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle & Cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Release Keystore & Compute Version
+        id: release_meta
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${{ runner.temp }}/veyra-upload-key.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > "$KEYSTORE_PATH"
+          if [ ! -s "$KEYSTORE_PATH" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 geçerli bir keystore dosyasına çözümlenemedi."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass:env STORE_PASSWORD -alias upload >/dev/null 2>&1; then
+            echo "::error::Keystore içinde 'upload' alias'ı bulunamadı veya STORE_PASSWORD hatalı (app/build.gradle.kts keyAlias='upload' bekler)."
+            exit 1
+          fi
+
+          TAG_NAME="${GITHUB_REF_NAME}"
+          VERSION_NAME="${TAG_NAME#v}"
+          VERSION_NAME="${VERSION_NAME#V}"
+          if echo "$VERSION_NAME" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            BASE_VER=$(echo "$VERSION_NAME" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
+            VERSION_CODE=$(( MAJOR * 10000000 + MINOR * 100000 + PATCH * 1000 + (GITHUB_RUN_NUMBER % 1000) ))
+          else
+            VERSION_CODE=$(( 10000000 + GITHUB_RUN_NUMBER ))
+          fi
+
+          echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Release Sürümü: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Run Unit Tests Before Release
+        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:testDebugUnitTest" --stacktrace
+
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ steps.release_meta.outputs.keystore_path }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VEYRA_VERSION_CODE: ${{ steps.release_meta.outputs.version_code }}
+          VEYRA_VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
+        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:assembleRelease" --stacktrace
+
+      - name: Verify Release APK Signature & Compute SHA-256
+        id: release_apk
+        run: |
+          set -euo pipefail
+          MODULE_DIR="${{ steps.detect_module.outputs.module_dir }}"
+          RAW_APK=$(find "${MODULE_DIR}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::İmzalı Release APK ${MODULE_DIR}/build/outputs/apk/release altında bulunamadı."
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name "apksigner" | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$RAW_APK"
+          fi
+
+          RELEASE_APK="${MODULE_DIR}/build/outputs/apk/release/VEYRA-${GITHUB_REF_NAME}-release.apk"
+          cp "$RAW_APK" "$RELEASE_APK"
+          SHA256=$(sha256sum "$RELEASE_APK" | awk '{print $1}')
+
+          echo "apk_path=$RELEASE_APK" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          {
+            echo "### VEYRA Release APK Hazır (${GITHUB_REF_NAME})"
+            echo "- **versionName:** \`${{ steps.release_meta.outputs.version_name }}\`"
+            echo "- **versionCode:** \`${{ steps.release_meta.outputs.version_code }}\`"
+            echo "- **APK Yolu:** \`$RELEASE_APK\`"
+            echo "- **SHA-256:** \`$SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VEYRA-APK
+          path: ${{ steps.release_apk.outputs.apk_path }}
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: VEYRA ${{ github.ref_name }}
+          files: ${{ steps.release_apk.outputs.apk_path }}
+          body: |
+            ## VEYRA ${{ github.ref_name }}
+
+            - **Sürüm:** `v${{ steps.release_meta.outputs.version_name }}` (`versionCode: ${{ steps.release_meta.outputs.version_code }}`)
+            - **SHA-256:** `${{ steps.release_apk.outputs.sha256 }}`
+
+            Değişiklik detayları için `CHANGELOG.md` dosyasına göz atın.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Clean Up Temporary Keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/veyra-upload-key.jks"
+
+      - name: Collect Failure Diagnostics & Reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: VEYRA-Release-Error-Reports
+          path: |
+            ${{ steps.detect_module.outputs.module_dir }}/build/reports
+            build/reports
+          retention-days: 7
+          if-no-files-found: ignore

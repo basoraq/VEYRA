@@ -29,7 +29,7 @@
    - İleride yeni bir katalog veya bölgesel platform sağlayıcısı `MediaCatalogProvider` / `PlatformLinkProvider` arayüzü uygulanarak doğrudan eklenebilir.
 3. **GitHub Releases Güncelleme Denetleyicisi:**
    - Uygulama içinden **Profil → Uygulama Sürümü & GitHub → Depo** bölümünden kendi `owner/repo` bilginizi tanımlayabilirsiniz.
-   - `v*` etiketi pushlandığında `.github/workflows/android-release.yml` otomatik olarak APK derler, SHA-256 özetini hesaplar ve GitHub Release olarak yayınlar.
+   - `v*` etiketi pushlandığında `.github/workflows/android-apk.yml` otomatik olarak imzalı Release APK derler, SHA-256 özetini hesaplar ve GitHub Release olarak yayınlar.
 
 ---
 
