@@ -363,11 +363,18 @@ jobs:
             exit 1
           fi
 
+          ALL_ALIASES=$(LANG=C LC_ALL=C keytool -list -v \
+            -keystore "$TEMP_KEYSTORE" \
+            -storepass:env KEYSTORE_PASSWORD 2>/dev/null \
+            | grep -E '^[[:space:]]*Alias name:' \
+            | sed -E 's/^[[:space:]]*Alias name:[[:space:]]*//' \
+            | tr '\n' ',' | sed 's/,$//' || true)
+
           CERT_INFO=$(LANG=C LC_ALL=C keytool -list -v \
             -keystore "$TEMP_KEYSTORE" \
             -storepass:env KEYSTORE_PASSWORD \
             -alias "$KEY_ALIAS" 2>/dev/null) || {
-            echo "::error::Keystore açılamadı veya belirtilen alias bulunamadı (parola/alias bilgisi güvenlik için loglanmaz)."
+            echo "::error::Keystore açılamadı veya KEY_ALIAS Secret'ı keystore içindeki alias ile eşleşmiyor. Keystore içindeki gerçek alias(lar): ${ALL_ALIASES:-bulunamadı}"
             exit 1
           }
 
@@ -382,8 +389,10 @@ jobs:
           echo "============================================================"
           echo "VEYRA Release İmza Sertifikası Parmak İzleri"
           echo "============================================================"
-          echo "SHA-1   : $SHA1_FP"
-          echo "SHA-256 : $SHA256_FP"
+          echo "Alias(lar) : ${ALL_ALIASES:-$KEY_ALIAS}"
+          echo "Doğrulanan : $KEY_ALIAS"
+          echo "SHA-1      : $SHA1_FP"
+          echo "SHA-256    : $SHA256_FP"
           echo "============================================================"
 
           {
@@ -488,12 +497,14 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           MISSING=()
           [ -z "${KEYSTORE_BASE64:-}" ] && MISSING+=("KEYSTORE_BASE64")
           [ -z "${KEYSTORE_PASSWORD:-}" ] && MISSING+=("KEYSTORE_PASSWORD")
+          [ -z "${KEY_ALIAS:-}" ] && MISSING+=("KEY_ALIAS")
           [ -z "${KEY_PASSWORD:-}" ] && MISSING+=("KEY_PASSWORD")
           if [ ${#MISSING[@]} -gt 0 ]; then
             echo "::error::Release APK imzalanamıyor — eksik GitHub Secrets: ${MISSING[*]}"
@@ -604,7 +615,7 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'upload' }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           set -euo pipefail
           KEYSTORE_PATH="${{ runner.temp }}/veyra-upload-key.jks"
@@ -613,11 +624,28 @@ jobs:
             echo "::error::KEYSTORE_BASE64 geçerli bir keystore dosyasına çözümlenemedi."
             exit 1
           fi
+
+          KEYSTORE_LIST=$(LANG=C LC_ALL=C keytool -list -v \
+            -keystore "$KEYSTORE_PATH" \
+            -storepass:env STORE_PASSWORD 2>/dev/null) || {
+            echo "::error::Keystore açılamadı; KEYSTORE_PASSWORD değerini kontrol edin (parola güvenlik için loglanmaz)."
+            exit 1
+          }
+
+          DETECTED_ALIASES=$(printf '%s\n' "$KEYSTORE_LIST" \
+            | grep -E '^[[:space:]]*Alias name:' \
+            | sed -E 's/^[[:space:]]*Alias name:[[:space:]]*//' \
+            | tr '\n' ',' | sed 's/,$//' || true)
+          echo "Keystore içinde tespit edilen gerçek alias(lar): ${DETECTED_ALIASES:-bulunamadı}"
+
           if ! keytool -list -keystore "$KEYSTORE_PATH" -storepass:env STORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null 2>&1; then
-            echo "::error::Keystore açılamadı, parola hatalı veya alias bulunamadı."
+            echo "::error::GitHub Secret KEY_ALIAS değeri keystore içindeki gerçek alias ile eşleşmiyor. Tespit edilen gerçek alias(lar): ${DETECTED_ALIASES:-bulunamadı}"
             exit 1
           fi
+
+          echo "Doğrulandı: İmzalama için KEY_ALIAS eşleşti ($KEY_ALIAS)."
           echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+          echo "key_alias=$KEY_ALIAS" >> "$GITHUB_OUTPUT"
 
       - name: Ensure Gradle Wrapper and Execute Permissions
         working-directory: ${{ steps.detect_project.outputs.project_dir }}
@@ -637,6 +665,7 @@ jobs:
         env:
           KEYSTORE_PATH: ${{ steps.release_keystore.outputs.keystore_path }}
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ steps.release_keystore.outputs.key_alias }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
           VEYRA_VERSION_CODE: ${{ steps.version_meta.outputs.version_code }}
           VEYRA_VERSION_NAME: ${{ steps.version_meta.outputs.version_name }}
