@@ -23,6 +23,12 @@ jobs:
     name: Debug APK & Tests
     runs-on: ubuntu-latest
     if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: read
+    outputs:
+      module_repo_path: ${{ steps.detect_project.outputs.module_repo_path }}
+      apk_sha256: ${{ steps.locate_apk.outputs.sha256 }}
+      apk_size_human: ${{ steps.locate_apk.outputs.size_human }}
 
     steps:
       - name: Checkout repository
@@ -47,11 +53,8 @@ jobs:
           fi
 
           PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          if [ "$PROJECT_DIR" = "." ]; then
-            PROJECT_PREFIX=""
-          else
+          if [ "$PROJECT_DIR" != "." ]; then
             PROJECT_DIR="${PROJECT_DIR#./}"
-            PROJECT_PREFIX="${PROJECT_DIR}/"
           fi
 
           MODULE_BUILD_FILE=""
@@ -98,32 +101,111 @@ jobs:
           echo "gradle_version=$GRADLE_VERSION" >> "$GITHUB_OUTPUT"
           echo "Proje dizini: $PROJECT_DIR | Modül: $GRADLE_MODULE | Gradle: $GRADLE_VERSION"
 
-      - name: Prepare Firebase google-services.json
+      - name: Check Firebase Config on Pull Request (No Secrets)
+        if: github.event_name == 'pull_request'
         env:
+          TARGET_PATH: ${{ steps.detect_project.outputs.module_repo_path }}/google-services.json
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          target_path = os.environ["TARGET_PATH"]
+          if os.path.isfile(target_path):
+              try:
+                  with open(target_path, "r", encoding="utf-8-sig") as f:
+                      data = json.load(f)
+                  if not isinstance(data, dict) or "project_info" not in data or not isinstance(data.get("client"), list):
+                      raise ValueError("Missing Firebase keys")
+                  print(f"Pull Request: Repodaki {target_path} doğrulandı (gizli anahtar kullanılmadı).")
+              except Exception:
+                  print(f"::error::Repodaki {target_path} dosyası geçerli bir Firebase google-services.json değil.")
+                  sys.exit(1)
+          else:
+              print(f"::notice::Pull Request derlemesinde gizli anahtar kullanılmaz; {target_path} repoda bulunmadığından Gradle MissingGoogleServicesStrategy.WARN ile devam edecek.")
+          PY
+
+      - name: Prepare Firebase google-services.json
+        if: github.event_name != 'pull_request'
+        env:
+          TARGET_PATH: ${{ steps.detect_project.outputs.module_repo_path }}/google-services.json
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          set -euo pipefail
-          TARGET_PATH="${{ steps.detect_project.outputs.module_repo_path }}/google-services.json"
-          if [ -f "$TARGET_PATH" ]; then
-            echo "Mevcut $TARGET_PATH kullanılıyor."
-          elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > "$TARGET_PATH"
-            if [ ! -s "$TARGET_PATH" ] || ! python3 -c "import json, sys; json.load(open(sys.argv[1]))" "$TARGET_PATH" >/dev/null 2>&1; then
-              rm -f "$TARGET_PATH"
-              echo "::error::GOOGLE_SERVICES_JSON_BASE64 geçerli bir JSON dosyasına çözümlenemedi."
-              exit 1
-            fi
-            echo "$TARGET_PATH Secret üzerinden doğrulandı ve oluşturuldu."
-          else
-            echo "::error::Firebase yapılandırması eksik: $TARGET_PATH dosyası repoda yok ve GOOGLE_SERVICES_JSON_BASE64 Secret'ı tanımlanmamış."
-            {
-              echo "### Firebase Yapılandırması Eksik"
-              echo "- \`$TARGET_PATH\` dosyası GitHub deposunda bulunamadı."
-              echo "- \`GOOGLE_SERVICES_JSON_BASE64\` GitHub Secret'ı da tanımlı değil."
-              echo "- Çözüm: \`$TARGET_PATH\` dosyasını repoya dahil edin veya \`base64 -w 0 $TARGET_PATH\` çıktısını \`GOOGLE_SERVICES_JSON_BASE64\` Secret'ı olarak ekleyin."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import json
+          import os
+          import sys
+
+          target_path = os.environ["TARGET_PATH"]
+          raw_json_secret = os.environ.get("GOOGLE_SERVICES_JSON", "")
+          b64_json_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
+
+          def validate_firebase_json(content: str, source_label: str) -> str:
+              clean_json = content.lstrip("\ufeff")
+              try:
+                  parsed = json.loads(clean_json)
+              except json.JSONDecodeError as exc:
+                  print(f"::error::{source_label} geçerli bir JSON değil (satır {exc.lineno}, sütun {exc.colno}).")
+                  sys.exit(1)
+              if not isinstance(parsed, dict) or "project_info" not in parsed or not isinstance(parsed.get("client"), list):
+                  print(f"::error::{source_label} geçerli bir Firebase google-services.json yapısına sahip değil ('project_info' veya 'client' eksik).")
+                  sys.exit(1)
+              return clean_json
+
+          if os.path.isfile(target_path):
+              try:
+                  with open(target_path, "r", encoding="utf-8-sig") as f:
+                      existing_content = f.read()
+                  validate_firebase_json(existing_content, f"Repodaki {target_path}")
+                  print(f"Mevcut {target_path} dosyası korundu ve JSON doğrulaması geçti.")
+                  sys.exit(0)
+              except SystemExit:
+                  raise
+              except Exception:
+                  print(f"::error::Repodaki {target_path} dosyası okunamadı.")
+                  sys.exit(1)
+
+          source_used = ""
+          clean_payload = ""
+
+          if raw_json_secret.strip():
+              clean_payload = validate_firebase_json(raw_json_secret, "GOOGLE_SERVICES_JSON")
+              source_used = "GOOGLE_SERVICES_JSON"
+          elif b64_json_secret.strip():
+              compact_b64 = "".join(b64_json_secret.split())
+              try:
+                  decoded_bytes = base64.b64decode(compact_b64, validate=True)
+                  decoded_text = decoded_bytes.decode("utf-8")
+              except (binascii.Error, UnicodeDecodeError):
+                  print("::error::GOOGLE_SERVICES_JSON_BASE64 geçerli bir Base64/UTF-8 google-services.json verisi değil.")
+                  sys.exit(1)
+              clean_payload = validate_firebase_json(decoded_text, "GOOGLE_SERVICES_JSON_BASE64")
+              source_used = "GOOGLE_SERVICES_JSON_BASE64"
+          else:
+              print(f"::error::Firebase yapılandırması eksik: {target_path} repoda yok ve GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 Secret'ı tanımlanmamış.")
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as sf:
+                      sf.write(
+                          "### Firebase Yapılandırması Eksik\n"
+                          f"- `{target_path}` dosyası GitHub deposunda bulunamadı.\n"
+                          "- `GOOGLE_SERVICES_JSON` (ham JSON) veya `GOOGLE_SERVICES_JSON_BASE64` Secret'ı tanımlı değil.\n"
+                          "- Çözüm: Firebase Console'dan indirdiğiniz gerçek `google-services.json` içeriğini `GOOGLE_SERVICES_JSON` olarak ekleyin.\n"
+                      )
+              sys.exit(1)
+
+          target_dir = os.path.dirname(target_path)
+          if target_dir:
+              os.makedirs(target_dir, exist_ok=True)
+          with open(target_path, "w", encoding="utf-8") as out:
+              out.write(clean_payload)
+
+          print(f"{target_path} {source_used} Secret'ından oluşturuldu ve JSON doğrulaması geçti.")
+          PY
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -203,20 +285,39 @@ jobs:
         run: |
           set -euo pipefail
           MODULE_REPO_PATH="${{ steps.detect_project.outputs.module_repo_path }}"
-          APK_PATH=$(find "${MODULE_REPO_PATH}/build/outputs/apk/debug" -maxdepth 2 -name "*.apk" | head -n 1 || true)
-          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
-            echo "::error::Debug APK çıktısı ${MODULE_REPO_PATH}/build/outputs/apk/debug altında bulunamadı."
+          RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/debug" -maxdepth 2 -name "*.apk" ! -name "VEYRA-debug.apk" | head -n 1 || true)
+          if [ -z "$RAW_APK" ] || [ ! -s "$RAW_APK" ]; then
+            RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/debug" -maxdepth 2 -name "*.apk" | head -n 1 || true)
+          fi
+          if [ -z "$RAW_APK" ] || [ ! -s "$RAW_APK" ]; then
+            echo "::error::Geçerli ve boş olmayan Debug APK çıktısı ${MODULE_REPO_PATH}/build/outputs/apk/debug altında bulunamadı."
             exit 1
           fi
-          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
-          echo "apk_path=$APK_PATH" >> "$GITHUB_OUTPUT"
+
+          FINAL_APK="${MODULE_REPO_PATH}/build/outputs/apk/debug/VEYRA-debug.apk"
+          if [ "$RAW_APK" != "$FINAL_APK" ]; then
+            cp "$RAW_APK" "$FINAL_APK"
+          fi
+
+          if [ ! -s "$FINAL_APK" ] || ! python3 -m zipfile -t "$FINAL_APK" >/dev/null 2>&1; then
+            echo "::error::Üretilen Debug APK boş veya geçerli bir APK arşivi değil: $FINAL_APK"
+            exit 1
+          fi
+
+          SHA256=$(sha256sum "$FINAL_APK" | awk '{print $1}')
+          SIZE_BYTES=$(wc -c < "$FINAL_APK" | tr -d ' ')
+          SIZE_HUMAN=$(awk -v bytes="$SIZE_BYTES" 'BEGIN { printf "%.2f MB", bytes / (1024 * 1024) }')
+
+          echo "apk_path=$FINAL_APK" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-          echo "Debug APK hazır: $APK_PATH"
+          echo "size_human=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
+          echo "Debug APK hazır: $FINAL_APK ($SIZE_HUMAN)"
           {
             echo "### VEYRA Debug APK Derlemesi Başarılı"
             echo "- **Proje Dizini:** \`${{ steps.detect_project.outputs.project_dir }}\`"
             echo "- **Modül:** \`${{ steps.detect_project.outputs.gradle_module }}\`"
-            echo "- **APK Yolu:** \`$APK_PATH\`"
+            echo "- **APK Dosyası:** \`VEYRA-debug.apk\` (\`$FINAL_APK\`)"
+            echo "- **Boyut:** \`$SIZE_HUMAN\`"
             echo "- **SHA-256:** \`$SHA256\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -239,10 +340,89 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  publish-debug-release:
+    name: Publish Debug Pre-release
+    needs: [build-debug]
+    runs-on: ubuntu-latest
+    if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Verified Debug APK Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: VEYRA-APK
+          path: release-artifacts
+
+      - name: Verify Debug APK & Generate Release Metadata
+        id: debug_meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          APK_FILE="release-artifacts/VEYRA-debug.apk"
+          if [ ! -f "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
+            echo "::error::Yayınlanacak VEYRA-debug.apk bulunamadı veya dosya boş."
+            exit 1
+          fi
+
+          if ! python3 -m zipfile -t "$APK_FILE" >/dev/null 2>&1; then
+            echo "::error::VEYRA-debug.apk bütünlük kontrolünden geçemedi; yayınlama iptal edildi."
+            exit 1
+          fi
+
+          BASE_TAG="debug-$(date -u +'%Y%m%d-%H%M')"
+          RELEASE_DATE_UTC="$(date -u +'%Y-%m-%d %H:%M UTC')"
+          TAG_NAME="$BASE_TAG"
+
+          EXISTING_COMMIT=$(gh api "repos/${REPO}/releases/tags/${BASE_TAG}" --jq '.target_commitish // ""' 2>/dev/null || true)
+          if [ -n "$EXISTING_COMMIT" ] && [ "$EXISTING_COMMIT" != "${GITHUB_SHA}" ]; then
+            TAG_NAME="${BASE_TAG}-r${GITHUB_RUN_NUMBER}"
+          fi
+
+          SHA256=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          SIZE_BYTES=$(wc -c < "$APK_FILE" | tr -d ' ')
+          SIZE_HUMAN=$(awk -v bytes="$SIZE_BYTES" 'BEGIN { printf "%.2f MB", bytes / (1024 * 1024) }')
+
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "release_date=$RELEASE_DATE_UTC" >> "$GITHUB_OUTPUT"
+          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "size_human=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
+          echo "Debug Pre-release etiketi: $TAG_NAME | Dosya: $APK_FILE ($SIZE_HUMAN)"
+
+      - name: Publish Debug APK to GitHub Releases
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.debug_meta.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: VEYRA Android - Debug Build
+          prerelease: true
+          make_latest: 'false'
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: ${{ steps.debug_meta.outputs.apk_path }}
+          body: |
+            ## VEYRA Android - Debug Build
+
+            - **Sürüm Etiketi:** `${{ steps.debug_meta.outputs.tag_name }}`
+            - **Sürüm Tarihi:** ${{ steps.debug_meta.outputs.release_date }}
+            - **Derleme Türü:** Debug (Pre-release)
+            - **APK Dosya Adı:** `VEYRA-debug.apk`
+            - **Dosya Boyutu:** ${{ steps.debug_meta.outputs.size_human }}
+            - **SHA-256:** `${{ steps.debug_meta.outputs.sha256 }}`
+            - **Commit:** `${{ github.sha }}`
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   signing-fingerprints:
     name: Release Signing Certificate Check
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
 
     steps:
       - name: Set up JDK 21
@@ -309,12 +489,18 @@ jobs:
         if: always()
         run: rm -f "${{ runner.temp }}/veyra-fingerprint-check.jks"
 
-  release:
-    name: Signed Release APK & GitHub Release
+  build-release:
+    name: Signed Release APK Build
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      version_name: ${{ steps.release_meta.outputs.version_name }}
+      version_code: ${{ steps.release_meta.outputs.version_code }}
+      apk_sha256: ${{ steps.release_apk.outputs.sha256 }}
+      size_human: ${{ steps.release_apk.outputs.size_human }}
+      release_date: ${{ steps.release_apk.outputs.release_date }}
 
     steps:
       - name: Checkout repository
@@ -412,23 +598,83 @@ jobs:
 
       - name: Prepare Firebase google-services.json
         env:
+          TARGET_PATH: ${{ steps.detect_project.outputs.module_repo_path }}/google-services.json
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          set -euo pipefail
-          TARGET_PATH="${{ steps.detect_project.outputs.module_repo_path }}/google-services.json"
-          if [ -f "$TARGET_PATH" ]; then
-            echo "Mevcut $TARGET_PATH kullanılıyor."
-          elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
-            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 -d > "$TARGET_PATH"
-            if [ ! -s "$TARGET_PATH" ] || ! python3 -c "import json, sys; json.load(open(sys.argv[1]))" "$TARGET_PATH" >/dev/null 2>&1; then
-              rm -f "$TARGET_PATH"
-              echo "::error::GOOGLE_SERVICES_JSON_BASE64 geçerli bir JSON dosyasına çözümlenemedi."
-              exit 1
-            fi
-          else
-            echo "::error::Firebase yapılandırması eksik: $TARGET_PATH dosyası yok ve GOOGLE_SERVICES_JSON_BASE64 tanımlanmamış."
-            exit 1
-          fi
+          python3 - <<'PY'
+          import base64
+          import binascii
+          import json
+          import os
+          import sys
+
+          target_path = os.environ["TARGET_PATH"]
+          raw_json_secret = os.environ.get("GOOGLE_SERVICES_JSON", "")
+          b64_json_secret = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
+
+          def validate_firebase_json(content: str, source_label: str) -> str:
+              clean_json = content.lstrip("\ufeff")
+              try:
+                  parsed = json.loads(clean_json)
+              except json.JSONDecodeError as exc:
+                  print(f"::error::{source_label} geçerli bir JSON değil (satır {exc.lineno}, sütun {exc.colno}).")
+                  sys.exit(1)
+              if not isinstance(parsed, dict) or "project_info" not in parsed or not isinstance(parsed.get("client"), list):
+                  print(f"::error::{source_label} geçerli bir Firebase google-services.json yapısına sahip değil ('project_info' veya 'client' eksik).")
+                  sys.exit(1)
+              return clean_json
+
+          if os.path.isfile(target_path):
+              try:
+                  with open(target_path, "r", encoding="utf-8-sig") as f:
+                      existing_content = f.read()
+                  validate_firebase_json(existing_content, f"Repodaki {target_path}")
+                  print(f"Mevcut {target_path} dosyası korundu ve JSON doğrulaması geçti.")
+                  sys.exit(0)
+              except SystemExit:
+                  raise
+              except Exception:
+                  print(f"::error::Repodaki {target_path} dosyası okunamadı.")
+                  sys.exit(1)
+
+          source_used = ""
+          clean_payload = ""
+
+          if raw_json_secret.strip():
+              clean_payload = validate_firebase_json(raw_json_secret, "GOOGLE_SERVICES_JSON")
+              source_used = "GOOGLE_SERVICES_JSON"
+          elif b64_json_secret.strip():
+              compact_b64 = "".join(b64_json_secret.split())
+              try:
+                  decoded_bytes = base64.b64decode(compact_b64, validate=True)
+                  decoded_text = decoded_bytes.decode("utf-8")
+              except (binascii.Error, UnicodeDecodeError):
+                  print("::error::GOOGLE_SERVICES_JSON_BASE64 geçerli bir Base64/UTF-8 google-services.json verisi değil.")
+                  sys.exit(1)
+              clean_payload = validate_firebase_json(decoded_text, "GOOGLE_SERVICES_JSON_BASE64")
+              source_used = "GOOGLE_SERVICES_JSON_BASE64"
+          else:
+              print(f"::error::Firebase yapılandırması eksik: {target_path} repoda yok ve GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 Secret'ı tanımlanmamış.")
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as sf:
+                      sf.write(
+                          "### Firebase Yapılandırması Eksik\n"
+                          f"- `{target_path}` dosyası GitHub deposunda bulunamadı.\n"
+                          "- `GOOGLE_SERVICES_JSON` (ham JSON) veya `GOOGLE_SERVICES_JSON_BASE64` Secret'ı tanımlı değil.\n"
+                          "- Çözüm: Firebase Console'dan indirdiğiniz gerçek `google-services.json` içeriğini `GOOGLE_SERVICES_JSON` olarak ekleyin.\n"
+                      )
+              sys.exit(1)
+
+          target_dir = os.path.dirname(target_path)
+          if target_dir:
+              os.makedirs(target_dir, exist_ok=True)
+          with open(target_path, "w", encoding="utf-8") as out:
+              out.write(clean_payload)
+
+          print(f"{target_path} {source_used} Secret'ından oluşturuldu ve JSON doğrulaması geçti.")
+          PY
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -516,9 +762,12 @@ jobs:
         run: |
           set -euo pipefail
           MODULE_REPO_PATH="${{ steps.detect_project.outputs.module_repo_path }}"
-          RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
-          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
-            echo "::error::İmzalı Release APK ${MODULE_REPO_PATH}/build/outputs/apk/release altında bulunamadı."
+          RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" ! -name "VEYRA-release.apk" | head -n 1 || true)
+          if [ -z "$RAW_APK" ] || [ ! -s "$RAW_APK" ]; then
+            RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
+          fi
+          if [ -z "$RAW_APK" ] || [ ! -s "$RAW_APK" ]; then
+            echo "::error::İmzalı Release APK ${MODULE_REPO_PATH}/build/outputs/apk/release altında bulunamadı veya boş."
             exit 1
           fi
 
@@ -527,17 +776,31 @@ jobs:
             "$APKSIGNER" verify --print-certs "$RAW_APK"
           fi
 
-          RELEASE_APK="${MODULE_REPO_PATH}/build/outputs/apk/release/VEYRA-${GITHUB_REF_NAME}-release.apk"
-          cp "$RAW_APK" "$RELEASE_APK"
+          RELEASE_APK="${MODULE_REPO_PATH}/build/outputs/apk/release/VEYRA-release.apk"
+          if [ "$RAW_APK" != "$RELEASE_APK" ]; then
+            cp "$RAW_APK" "$RELEASE_APK"
+          fi
+
+          if [ ! -s "$RELEASE_APK" ] || ! python3 -m zipfile -t "$RELEASE_APK" >/dev/null 2>&1; then
+            echo "::error::Üretilen Release APK boş veya geçerli bir APK arşivi değil: $RELEASE_APK"
+            exit 1
+          fi
+
           SHA256=$(sha256sum "$RELEASE_APK" | awk '{print $1}')
+          SIZE_BYTES=$(wc -c < "$RELEASE_APK" | tr -d ' ')
+          SIZE_HUMAN=$(awk -v bytes="$SIZE_BYTES" 'BEGIN { printf "%.2f MB", bytes / (1024 * 1024) }')
+          RELEASE_DATE_UTC="$(date -u +'%Y-%m-%d %H:%M UTC')"
 
           echo "apk_path=$RELEASE_APK" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "size_human=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
+          echo "release_date=$RELEASE_DATE_UTC" >> "$GITHUB_OUTPUT"
           {
             echo "### VEYRA Release APK Hazır (${GITHUB_REF_NAME})"
             echo "- **versionName:** \`${{ steps.release_meta.outputs.version_name }}\`"
             echo "- **versionCode:** \`${{ steps.release_meta.outputs.version_code }}\`"
-            echo "- **APK Yolu:** \`$RELEASE_APK\`"
+            echo "- **APK Dosyası:** \`VEYRA-release.apk\` (\`$RELEASE_APK\`)"
+            echo "- **Boyut:** \`$SIZE_HUMAN\`"
             echo "- **SHA-256:** \`$SHA256\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -548,21 +811,6 @@ jobs:
           path: ${{ steps.release_apk.outputs.apk_path }}
           retention-days: 14
           if-no-files-found: error
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          name: VEYRA ${{ github.ref_name }}
-          files: ${{ steps.release_apk.outputs.apk_path }}
-          body: |
-            ## VEYRA ${{ github.ref_name }}
-
-            - **Sürüm:** `v${{ steps.release_meta.outputs.version_name }}` (`versionCode: ${{ steps.release_meta.outputs.version_code }}`)
-            - **SHA-256:** `${{ steps.release_apk.outputs.sha256 }}`
-
-            Değişiklik detayları için `CHANGELOG.md` dosyasına göz atın.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Clean Up Temporary Keystore
         if: always()
@@ -578,3 +826,55 @@ jobs:
             ${{ steps.detect_project.outputs.project_dir }}/build/reports
           retention-days: 7
           if-no-files-found: ignore
+
+  publish-release:
+    name: Publish Stable GitHub Release
+    needs: [build-release]
+    runs-on: ubuntu-latest
+    if: success() && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Verified Release APK Artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: VEYRA-APK
+          path: release-artifacts
+
+      - name: Verify Release APK Before Publishing
+        run: |
+          set -euo pipefail
+          APK_FILE="release-artifacts/VEYRA-release.apk"
+          if [ ! -f "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
+            echo "::error::Yayınlanacak VEYRA-release.apk bulunamadı veya dosya boş."
+            exit 1
+          fi
+          if ! python3 -m zipfile -t "$APK_FILE" >/dev/null 2>&1; then
+            echo "::error::VEYRA-release.apk bütünlük kontrolünden geçemedi; yayınlama iptal edildi."
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: VEYRA ${{ github.ref_name }}
+          prerelease: false
+          make_latest: 'true'
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: release-artifacts/VEYRA-release.apk
+          body: |
+            ## VEYRA ${{ github.ref_name }}
+
+            - **Sürüm:** `v${{ needs.build-release.outputs.version_name }}` (`versionCode: ${{ needs.build-release.outputs.version_code }}`)
+            - **Sürüm Tarihi:** ${{ needs.build-release.outputs.release_date }}
+            - **Derleme Türü:** Release (İmzalı Kararlı Sürüm)
+            - **APK Dosya Adı:** `VEYRA-release.apk`
+            - **Dosya Boyutu:** ${{ needs.build-release.outputs.size_human }}
+            - **SHA-256:** `${{ needs.build-release.outputs.apk_sha256 }}`
+
+            Değişiklik detayları için `CHANGELOG.md` dosyasına göz atın.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
