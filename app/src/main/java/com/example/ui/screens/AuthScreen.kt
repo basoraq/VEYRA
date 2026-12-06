@@ -63,10 +63,11 @@ import com.example.ui.theme.VeyraPrimary
 import com.example.ui.theme.VeyraSurface
 import com.example.ui.theme.VeyraText
 import com.example.ui.theme.VeyraTextMuted
+import com.google.firebase.auth.FirebaseUser
 
 @Composable
 fun AuthScreen(
-    onAuthSuccess: () -> Unit
+    onAuthSuccess: (FirebaseUser?) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -80,9 +81,9 @@ fun AuthScreen(
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,
-            onAuthSuccess = {
+            onAuthSuccess = { user ->
                 isCheckingSilent = false
-                onAuthSuccess()
+                onAuthSuccess(user)
             },
             onUnauthenticated = {
                 isCheckingSilent = false
@@ -217,9 +218,9 @@ fun AuthScreen(
                             onGoogleSignInClicked(
                                 context = context,
                                 credentialManager = credentialManager,
-                                onAuthSuccess = {
+                                onAuthSuccess = { user ->
                                     isLoading = false
-                                    onAuthSuccess()
+                                    onAuthSuccess(user)
                                 },
                                 onAuthError = { msg ->
                                     isLoading = false

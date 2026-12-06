@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
   pull_request:
     branches:
       - main
@@ -16,23 +14,21 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-debug:
     name: Debug APK & Tests
     runs-on: ubuntu-latest
-    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
     permissions:
       contents: read
-    outputs:
-      module_repo_path: ${{ steps.detect_project.outputs.module_repo_path }}
-      apk_sha256: ${{ steps.locate_apk.outputs.sha256 }}
-      apk_size_human: ${{ steps.locate_apk.outputs.size_human }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      - name: Verify VEYRA Versioning Algorithm Tests
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
 
       - name: Detect Android Gradle project root and module
         id: detect_project
@@ -187,15 +183,6 @@ jobs:
               source_used = "GOOGLE_SERVICES_JSON_BASE64"
           else:
               print(f"::error::Firebase yapılandırması eksik: {target_path} repoda yok ve GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 Secret'ı tanımlanmamış.")
-              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-              if summary_path:
-                  with open(summary_path, "a", encoding="utf-8") as sf:
-                      sf.write(
-                          "### Firebase Yapılandırması Eksik\n"
-                          f"- `{target_path}` dosyası GitHub deposunda bulunamadı.\n"
-                          "- `GOOGLE_SERVICES_JSON` (ham JSON) veya `GOOGLE_SERVICES_JSON_BASE64` Secret'ı tanımlı değil.\n"
-                          "- Çözüm: Firebase Console'dan indirdiğiniz gerçek `google-services.json` içeriğini `GOOGLE_SERVICES_JSON` olarak ekleyin.\n"
-                      )
               sys.exit(1)
 
           target_dir = os.path.dirname(target_path)
@@ -310,7 +297,6 @@ jobs:
 
           echo "apk_path=$FINAL_APK" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-          echo "size_human=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
           echo "Debug APK hazır: $FINAL_APK ($SIZE_HUMAN)"
           {
             echo "### VEYRA Debug APK Derlemesi Başarılı"
@@ -339,83 +325,6 @@ jobs:
             ${{ steps.detect_project.outputs.project_dir }}/build/reports
           retention-days: 7
           if-no-files-found: ignore
-
-  publish-debug-release:
-    name: Publish Debug Pre-release
-    needs: [build-debug]
-    runs-on: ubuntu-latest
-    if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download Verified Debug APK Artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: VEYRA-APK
-          path: release-artifacts
-
-      - name: Verify Debug APK & Generate Release Metadata
-        id: debug_meta
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          APK_FILE="release-artifacts/VEYRA-debug.apk"
-          if [ ! -f "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
-            echo "::error::Yayınlanacak VEYRA-debug.apk bulunamadı veya dosya boş."
-            exit 1
-          fi
-
-          if ! python3 -m zipfile -t "$APK_FILE" >/dev/null 2>&1; then
-            echo "::error::VEYRA-debug.apk bütünlük kontrolünden geçemedi; yayınlama iptal edildi."
-            exit 1
-          fi
-
-          BASE_TAG="debug-$(date -u +'%Y%m%d-%H%M')"
-          RELEASE_DATE_UTC="$(date -u +'%Y-%m-%d %H:%M UTC')"
-          TAG_NAME="$BASE_TAG"
-
-          EXISTING_COMMIT=$(gh api "repos/${REPO}/releases/tags/${BASE_TAG}" --jq '.target_commitish // ""' 2>/dev/null || true)
-          if [ -n "$EXISTING_COMMIT" ] && [ "$EXISTING_COMMIT" != "${GITHUB_SHA}" ]; then
-            TAG_NAME="${BASE_TAG}-r${GITHUB_RUN_NUMBER}"
-          fi
-
-          SHA256=$(sha256sum "$APK_FILE" | awk '{print $1}')
-          SIZE_BYTES=$(wc -c < "$APK_FILE" | tr -d ' ')
-          SIZE_HUMAN=$(awk -v bytes="$SIZE_BYTES" 'BEGIN { printf "%.2f MB", bytes / (1024 * 1024) }')
-
-          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
-          echo "release_date=$RELEASE_DATE_UTC" >> "$GITHUB_OUTPUT"
-          echo "apk_path=$APK_FILE" >> "$GITHUB_OUTPUT"
-          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-          echo "size_human=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
-          echo "Debug Pre-release etiketi: $TAG_NAME | Dosya: $APK_FILE ($SIZE_HUMAN)"
-
-      - name: Publish Debug APK to GitHub Releases
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.debug_meta.outputs.tag_name }}
-          target_commitish: ${{ github.sha }}
-          name: VEYRA Android - Debug Build
-          prerelease: true
-          make_latest: 'false'
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: ${{ steps.debug_meta.outputs.apk_path }}
-          body: |
-            ## VEYRA Android - Debug Build
-
-            - **Sürüm Etiketi:** `${{ steps.debug_meta.outputs.tag_name }}`
-            - **Sürüm Tarihi:** ${{ steps.debug_meta.outputs.release_date }}
-            - **Derleme Türü:** Debug (Pre-release)
-            - **APK Dosya Adı:** `VEYRA-debug.apk`
-            - **Dosya Boyutu:** ${{ steps.debug_meta.outputs.size_human }}
-            - **SHA-256:** `${{ steps.debug_meta.outputs.sha256 }}`
-            - **Commit:** `${{ github.sha }}`
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   signing-fingerprints:
     name: Release Signing Certificate Check
@@ -489,22 +398,25 @@ jobs:
         if: always()
         run: rm -f "${{ runner.temp }}/veyra-fingerprint-check.jks"
 
-  build-release:
-    name: Signed Release APK Build
+  release:
+    name: Signed Release APK & GitHub Release
+    needs: [build-debug]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    concurrency:
+      group: veyra-release-serial
+      cancel-in-progress: false
     permissions:
-      contents: read
-    outputs:
-      version_name: ${{ steps.release_meta.outputs.version_name }}
-      version_code: ${{ steps.release_meta.outputs.version_code }}
-      apk_sha256: ${{ steps.release_apk.outputs.sha256 }}
-      size_human: ${{ steps.release_apk.outputs.size_human }}
-      release_date: ${{ steps.release_apk.outputs.release_date }}
+      contents: write
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository with full history
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify VEYRA Versioning Algorithm Tests
+        run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
 
       - name: Detect Android Gradle project root and module
         id: detect_project
@@ -586,13 +498,6 @@ jobs:
           if [ ${#MISSING[@]} -gt 0 ]; then
             echo "::error::Release APK imzalanamıyor — eksik GitHub Secrets: ${MISSING[*]}"
             echo "::error::Sahte veya debug imzalı APK üretilmedi. Lütfen eksik Secret değerlerini GitHub Settings -> Secrets and variables -> Actions altına ekleyin."
-            {
-              echo "### Release Derlemesi Durduruldu (Eksik İmzalama Secret'ları)"
-              echo "Aşağıdaki zorunlu GitHub Secrets tanımlı olmadığı için sahte imzalı APK üretilmedi:"
-              for s in "${MISSING[@]}"; do
-                echo "- \`$s\`"
-              done
-            } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
@@ -656,15 +561,6 @@ jobs:
               source_used = "GOOGLE_SERVICES_JSON_BASE64"
           else:
               print(f"::error::Firebase yapılandırması eksik: {target_path} repoda yok ve GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 Secret'ı tanımlanmamış.")
-              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-              if summary_path:
-                  with open(summary_path, "a", encoding="utf-8") as sf:
-                      sf.write(
-                          "### Firebase Yapılandırması Eksik\n"
-                          f"- `{target_path}` dosyası GitHub deposunda bulunamadı.\n"
-                          "- `GOOGLE_SERVICES_JSON` (ham JSON) veya `GOOGLE_SERVICES_JSON_BASE64` Secret'ı tanımlı değil.\n"
-                          "- Çözüm: Firebase Console'dan indirdiğiniz gerçek `google-services.json` içeriğini `GOOGLE_SERVICES_JSON` olarak ekleyin.\n"
-                      )
               sys.exit(1)
 
           target_dir = os.path.dirname(target_path)
@@ -695,8 +591,16 @@ jobs:
           gradle-version: ${{ steps.detect_project.outputs.gradle_version }}
           cache-provider: basic
 
-      - name: Prepare Release Keystore & Compute Version
-        id: release_meta
+      - name: Compute Next Unique VEYRA Release Version
+        id: version_meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/veyra_versioning.py --repo "${{ github.repository }}" --write-github-output
+
+      - name: Prepare Release Keystore
+        id: release_keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_STORE_PASSWORD }}
@@ -713,22 +617,7 @@ jobs:
             echo "::error::Keystore açılamadı, parola hatalı veya alias bulunamadı."
             exit 1
           fi
-
-          TAG_NAME="${GITHUB_REF_NAME}"
-          VERSION_NAME="${TAG_NAME#v}"
-          VERSION_NAME="${VERSION_NAME#V}"
-          if echo "$VERSION_NAME" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
-            BASE_VER=$(echo "$VERSION_NAME" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VER"
-            VERSION_CODE=$(( MAJOR * 10000000 + MINOR * 100000 + PATCH * 1000 + (GITHUB_RUN_NUMBER % 1000) ))
-          else
-            VERSION_CODE=$(( 10000000 + GITHUB_RUN_NUMBER ))
-          fi
-
           echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
-          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "Release Sürümü: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
 
       - name: Ensure Gradle Wrapper and Execute Permissions
         working-directory: ${{ steps.detect_project.outputs.project_dir }}
@@ -743,26 +632,25 @@ jobs:
             chmod +x gradlew
           fi
 
-      - name: Run Unit Tests Before Release
-        working-directory: ${{ steps.detect_project.outputs.project_dir }}
-        run: ./gradlew "${{ steps.detect_project.outputs.gradle_module }}:testDebugUnitTest" --stacktrace
-
       - name: Build Signed Release APK
         working-directory: ${{ steps.detect_project.outputs.project_dir }}
         env:
-          KEYSTORE_PATH: ${{ steps.release_meta.outputs.keystore_path }}
+          KEYSTORE_PATH: ${{ steps.release_keystore.outputs.keystore_path }}
           STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ANDROID_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ANDROID_KEY_PASSWORD }}
-          VEYRA_VERSION_CODE: ${{ steps.release_meta.outputs.version_code }}
-          VEYRA_VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
+          VEYRA_VERSION_CODE: ${{ steps.version_meta.outputs.version_code }}
+          VEYRA_VERSION_NAME: ${{ steps.version_meta.outputs.version_name }}
         run: ./gradlew "${{ steps.detect_project.outputs.gradle_module }}:assembleRelease" --stacktrace
 
-      - name: Verify Release APK Signature & Compute SHA-256
+      - name: Verify Signed Release APK & Stage Versioned Asset
         id: release_apk
         run: |
           set -euo pipefail
           MODULE_REPO_PATH="${{ steps.detect_project.outputs.module_repo_path }}"
-          RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" ! -name "VEYRA-release.apk" | head -n 1 || true)
+          TAG_NAME="${{ steps.version_meta.outputs.tag_name }}"
+          APK_FILENAME="${{ steps.version_meta.outputs.apk_filename }}"
+
+          RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" ! -name "VEYRA-v.*.apk" | head -n 1 || true)
           if [ -z "$RAW_APK" ] || [ ! -s "$RAW_APK" ]; then
             RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
           fi
@@ -776,7 +664,7 @@ jobs:
             "$APKSIGNER" verify --print-certs "$RAW_APK"
           fi
 
-          RELEASE_APK="${MODULE_REPO_PATH}/build/outputs/apk/release/VEYRA-release.apk"
+          RELEASE_APK="${MODULE_REPO_PATH}/build/outputs/apk/release/${APK_FILENAME}"
           if [ "$RAW_APK" != "$RELEASE_APK" ]; then
             cp "$RAW_APK" "$RELEASE_APK"
           fi
@@ -789,17 +677,25 @@ jobs:
           SHA256=$(sha256sum "$RELEASE_APK" | awk '{print $1}')
           SIZE_BYTES=$(wc -c < "$RELEASE_APK" | tr -d ' ')
           SIZE_HUMAN=$(awk -v bytes="$SIZE_BYTES" 'BEGIN { printf "%.2f MB", bytes / (1024 * 1024) }')
-          RELEASE_DATE_UTC="$(date -u +'%Y-%m-%d %H:%M UTC')"
+
+          NOTES_FILE="${{ runner.temp }}/release-notes.md"
+          python3 .github/scripts/veyra_versioning.py \
+            --notes-tag "$TAG_NAME" \
+            --previous-tag "${{ steps.version_meta.outputs.previous_tag }}" \
+            --apk-filename "$APK_FILENAME" \
+            --sha256 "$SHA256" \
+            --size-human "$SIZE_HUMAN" \
+            --notes-out "$NOTES_FILE"
 
           echo "apk_path=$RELEASE_APK" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
           echo "size_human=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
-          echo "release_date=$RELEASE_DATE_UTC" >> "$GITHUB_OUTPUT"
+          echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"
+
           {
-            echo "### VEYRA Release APK Hazır (${GITHUB_REF_NAME})"
-            echo "- **versionName:** \`${{ steps.release_meta.outputs.version_name }}\`"
-            echo "- **versionCode:** \`${{ steps.release_meta.outputs.version_code }}\`"
-            echo "- **APK Dosyası:** \`VEYRA-release.apk\` (\`$RELEASE_APK\`)"
+            echo "### VEYRA Release APK Hazır (${TAG_NAME})"
+            echo "- **Sürüm:** \`${TAG_NAME}\` (versionName=\`${{ steps.version_meta.outputs.version_name }}\`, versionCode=\`${{ steps.version_meta.outputs.version_code }}\`)"
+            echo "- **APK Dosyası:** \`${APK_FILENAME}\`"
             echo "- **Boyut:** \`$SIZE_HUMAN\`"
             echo "- **SHA-256:** \`$SHA256\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -807,10 +703,38 @@ jobs:
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v6
         with:
-          name: VEYRA-APK
+          name: VEYRA-Release-APK
           path: ${{ steps.release_apk.outputs.apk_path }}
           retention-days: 14
           if-no-files-found: error
+
+      - name: Publish Signed Release APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ steps.version_meta.outputs.tag_name }}"
+          APK_PATH="${{ steps.release_apk.outputs.apk_path }}"
+          NOTES_FILE="${{ steps.release_apk.outputs.notes_file }}"
+
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::Release APK dosyası bulunamadı veya boş: $APK_PATH"
+            exit 1
+          fi
+
+          if gh api "repos/${{ github.repository }}/releases/tags/${TAG_NAME}" >/dev/null 2>&1; then
+            echo "::error::${TAG_NAME} sürümü GitHub Releases'ta zaten mevcut; yinelenen veya eski sürümü silen yayın engellendi."
+            exit 1
+          fi
+
+          gh release create "$TAG_NAME" "$APK_PATH" \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "$TAG_NAME" \
+            --notes-file "$NOTES_FILE" \
+            --latest
+
+          echo "GitHub Release yayınlandı: $TAG_NAME ($(basename "$APK_PATH"))"
 
       - name: Clean Up Temporary Keystore
         if: always()
@@ -826,55 +750,3 @@ jobs:
             ${{ steps.detect_project.outputs.project_dir }}/build/reports
           retention-days: 7
           if-no-files-found: ignore
-
-  publish-release:
-    name: Publish Stable GitHub Release
-    needs: [build-release]
-    runs-on: ubuntu-latest
-    if: success() && startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download Verified Release APK Artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: VEYRA-APK
-          path: release-artifacts
-
-      - name: Verify Release APK Before Publishing
-        run: |
-          set -euo pipefail
-          APK_FILE="release-artifacts/VEYRA-release.apk"
-          if [ ! -f "$APK_FILE" ] || [ ! -s "$APK_FILE" ]; then
-            echo "::error::Yayınlanacak VEYRA-release.apk bulunamadı veya dosya boş."
-            exit 1
-          fi
-          if ! python3 -m zipfile -t "$APK_FILE" >/dev/null 2>&1; then
-            echo "::error::VEYRA-release.apk bütünlük kontrolünden geçemedi; yayınlama iptal edildi."
-            exit 1
-          fi
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: VEYRA ${{ github.ref_name }}
-          prerelease: false
-          make_latest: 'true'
-          overwrite_files: true
-          fail_on_unmatched_files: true
-          files: release-artifacts/VEYRA-release.apk
-          body: |
-            ## VEYRA ${{ github.ref_name }}
-
-            - **Sürüm:** `v${{ needs.build-release.outputs.version_name }}` (`versionCode: ${{ needs.build-release.outputs.version_code }}`)
-            - **Sürüm Tarihi:** ${{ needs.build-release.outputs.release_date }}
-            - **Derleme Türü:** Release (İmzalı Kararlı Sürüm)
-            - **APK Dosya Adı:** `VEYRA-release.apk`
-            - **Dosya Boyutu:** ${{ needs.build-release.outputs.size_human }}
-            - **SHA-256:** `${{ needs.build-release.outputs.apk_sha256 }}`
-
-            Değişiklik detayları için `CHANGELOG.md` dosyasına göz atın.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

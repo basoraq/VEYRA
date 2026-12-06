@@ -55,8 +55,8 @@ class GithubUpdateRepository(private val context: Context) {
                     throw httpErr
                 }
             }
-            val remoteVersion = dto.tagName.removePrefix("v").removePrefix("V").trim()
-            val currentVersion = BuildConfig.VERSION_NAME.removePrefix("v").removePrefix("V").trim()
+            val remoteVersion = dto.tagName.removePrefix("v").removePrefix("V").removePrefix(".").trim()
+            val currentVersion = BuildConfig.VERSION_NAME.removePrefix("v").removePrefix("V").removePrefix(".").trim()
             val body = dto.body.orEmpty()
             val apkAsset = dto.assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
             val sha256Match = Regex("(?i)sha256[:\\s]+([a-f0-9]{64})").find(body)?.groupValues?.getOrNull(1)

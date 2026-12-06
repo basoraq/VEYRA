@@ -31,6 +31,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -55,7 +56,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.data.firebase.VeyraFirestoreRepository
-import com.example.data.firebase.authStateFlow
 import com.example.data.firebase.signOut
 import com.example.data.model.CatalogSourceStatus
 import com.example.data.model.MediaType
@@ -89,6 +89,7 @@ import com.example.ui.theme.VeyraText
 import com.example.ui.theme.VeyraTextMuted
 import com.example.ui.viewmodel.VeyraViewModel
 import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 
 private enum class VeyraTab(
@@ -112,8 +113,15 @@ private const val ROUTE_PLATFORMS = "platforms"
 @Composable
 fun VeyraApp() {
     var showSplash by remember { mutableStateOf(true) }
-    val currentUser by remember { Firebase.auth.authStateFlow() }
-        .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            currentUser = auth.currentUser
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose { Firebase.auth.removeAuthStateListener(listener) }
+    }
 
     if (showSplash) {
         VeyraSplashScreen(onFinished = { showSplash = false })
@@ -121,7 +129,11 @@ fun VeyraApp() {
     }
 
     if (currentUser == null) {
-        AuthScreen(onAuthSuccess = { /* authStateFlow triggers automatically */ })
+        AuthScreen(
+            onAuthSuccess = { signedInUser ->
+                currentUser = signedInUser ?: Firebase.auth.currentUser
+            }
+        )
         return
     }
 
