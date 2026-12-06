@@ -28,23 +28,36 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Detect Android application module
-        id: detect_module
+      - name: Detect Android Gradle project root and module
+        id: detect_project
         run: |
           set -euo pipefail
-          if [ ! -f "settings.gradle.kts" ] && [ ! -f "settings.gradle" ]; then
-            echo "::error::Bu depo bir Gradle projesi değil (settings.gradle(.kts) bulunamadı)."
-            exit 1
+          SETTINGS_FILE=""
+          if [ -f "settings.gradle.kts" ]; then
+            SETTINGS_FILE="./settings.gradle.kts"
+          elif [ -f "settings.gradle" ]; then
+            SETTINGS_FILE="./settings.gradle"
+          else
+            SETTINGS_FILE=$(find . -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -not -path "./.gradle/*" -not -path "*/build/*" | sort | head -n 1 || true)
           fi
-          if [ ! -f "gradlew" ]; then
-            echo "::error::Gradle Wrapper (gradlew) proje kök dizininde bulunamadı."
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::Bu depo bir Android Gradle projesi değil (settings.gradle veya settings.gradle.kts bulunamadı)."
             exit 1
           fi
 
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          if [ "$PROJECT_DIR" = "." ]; then
+            PROJECT_PREFIX=""
+          else
+            PROJECT_DIR="${PROJECT_DIR#./}"
+            PROJECT_PREFIX="${PROJECT_DIR}/"
+          fi
+
           MODULE_BUILD_FILE=""
-          CANDIDATE_FILES=$(find . -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -not -path "./.gradle/*" -not -path "*/build/*" | sort)
+          CANDIDATE_FILES=$(find "$PROJECT_DIR" -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -not -path "*/.gradle/*" -not -path "*/build/*" | sort)
           for f in $CANDIDATE_FILES; do
-            if [ "$f" = "./build.gradle.kts" ] || [ "$f" = "./build.gradle" ]; then
+            if [ "$f" = "${PROJECT_DIR}/build.gradle.kts" ] || [ "$f" = "${PROJECT_DIR}/build.gradle" ]; then
               continue
             fi
             if grep -qE "com\.android\.application|libs\.plugins\.android\.application" "$f" && \
@@ -59,17 +72,38 @@ jobs:
             exit 1
           fi
 
-          MODULE_DIR=$(dirname "$MODULE_BUILD_FILE" | sed 's|^\./||')
+          MODULE_REL_DIR=$(dirname "$MODULE_BUILD_FILE")
+          if [ "$PROJECT_DIR" = "." ]; then
+            MODULE_DIR="${MODULE_REL_DIR#./}"
+            MODULE_REPO_PATH="$MODULE_DIR"
+          else
+            MODULE_DIR="${MODULE_REL_DIR#${PROJECT_DIR}/}"
+            MODULE_REPO_PATH="${PROJECT_DIR}/${MODULE_DIR}"
+          fi
+          GRADLE_MODULE=":$(echo "$MODULE_DIR" | tr '/' ':')"
+
+          WRAPPER_PROPS="${PROJECT_DIR}/gradle/wrapper/gradle-wrapper.properties"
+          GRADLE_VERSION="9.3.1"
+          if [ -f "$WRAPPER_PROPS" ]; then
+            DETECTED_VER=$(grep -E '^distributionUrl=' "$WRAPPER_PROPS" | sed -E 's/.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/' | head -n 1 || true)
+            if [ -n "$DETECTED_VER" ]; then
+              GRADLE_VERSION="$DETECTED_VER"
+            fi
+          fi
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "module_dir=$MODULE_DIR" >> "$GITHUB_OUTPUT"
-          echo "gradle_module=:$MODULE_DIR" >> "$GITHUB_OUTPUT"
-          echo "Tespit edilen Android modülü: :$MODULE_DIR ($MODULE_BUILD_FILE)"
+          echo "module_repo_path=$MODULE_REPO_PATH" >> "$GITHUB_OUTPUT"
+          echo "gradle_module=$GRADLE_MODULE" >> "$GITHUB_OUTPUT"
+          echo "gradle_version=$GRADLE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Proje dizini: $PROJECT_DIR | Modül: $GRADLE_MODULE | Gradle: $GRADLE_VERSION"
 
       - name: Prepare Firebase google-services.json
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
-          TARGET_PATH="${{ steps.detect_module.outputs.module_dir }}/google-services.json"
+          TARGET_PATH="${{ steps.detect_project.outputs.module_repo_path }}/google-services.json"
           if [ -f "$TARGET_PATH" ]; then
             echo "Mevcut $TARGET_PATH kullanılıyor."
           elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
@@ -98,6 +132,7 @@ jobs:
           java-version: '21'
 
       - name: Prepare Debug Keystore (Independent of Release Secrets)
+        working-directory: ${{ steps.detect_project.outputs.project_dir }}
         run: |
           set -euo pipefail
           KEYSTORE_OK=false
@@ -138,25 +173,39 @@ jobs:
       - name: Setup Gradle & Cache
         uses: gradle/actions/setup-gradle@v6
         with:
+          gradle-version: ${{ steps.detect_project.outputs.gradle_version }}
           cache-provider: basic
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Ensure Gradle Wrapper and Execute Permissions
+        working-directory: ${{ steps.detect_project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          GRADLE_VER="${{ steps.detect_project.outputs.gradle_version }}"
+          if [ -f "gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x gradlew
+            echo "Mevcut Gradle Wrapper doğrulandı (gradlew + gradle-wrapper.jar)."
+          else
+            echo "::warning::Repoda gradlew veya gradle-wrapper.jar eksik; Gradle ${GRADLE_VER} ile wrapper oluşturuluyor."
+            gradle wrapper --gradle-version "$GRADLE_VER"
+            chmod +x gradlew
+          fi
 
       - name: Run Unit & Robolectric Tests
-        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:testDebugUnitTest" --stacktrace
+        working-directory: ${{ steps.detect_project.outputs.project_dir }}
+        run: ./gradlew "${{ steps.detect_project.outputs.gradle_module }}:testDebugUnitTest" --stacktrace
 
       - name: Build Debug APK
-        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:assembleDebug" --stacktrace
+        working-directory: ${{ steps.detect_project.outputs.project_dir }}
+        run: ./gradlew "${{ steps.detect_project.outputs.gradle_module }}:assembleDebug" --stacktrace
 
       - name: Locate & Verify Debug APK
         id: locate_apk
         run: |
           set -euo pipefail
-          MODULE_DIR="${{ steps.detect_module.outputs.module_dir }}"
-          APK_PATH=$(find "${MODULE_DIR}/build/outputs/apk/debug" -maxdepth 2 -name "*.apk" | head -n 1 || true)
+          MODULE_REPO_PATH="${{ steps.detect_project.outputs.module_repo_path }}"
+          APK_PATH=$(find "${MODULE_REPO_PATH}/build/outputs/apk/debug" -maxdepth 2 -name "*.apk" | head -n 1 || true)
           if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
-            echo "::error::Debug APK çıktısı ${MODULE_DIR}/build/outputs/apk/debug altında bulunamadı."
+            echo "::error::Debug APK çıktısı ${MODULE_REPO_PATH}/build/outputs/apk/debug altında bulunamadı."
             exit 1
           fi
           SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
@@ -165,7 +214,8 @@ jobs:
           echo "Debug APK hazır: $APK_PATH"
           {
             echo "### VEYRA Debug APK Derlemesi Başarılı"
-            echo "- **Modül:** \`${{ steps.detect_module.outputs.gradle_module }}\`"
+            echo "- **Proje Dizini:** \`${{ steps.detect_project.outputs.project_dir }}\`"
+            echo "- **Modül:** \`${{ steps.detect_project.outputs.gradle_module }}\`"
             echo "- **APK Yolu:** \`$APK_PATH\`"
             echo "- **SHA-256:** \`$SHA256\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -184,8 +234,8 @@ jobs:
         with:
           name: VEYRA-Build-Error-Reports
           path: |
-            ${{ steps.detect_module.outputs.module_dir }}/build/reports
-            build/reports
+            ${{ steps.detect_project.outputs.module_repo_path }}/build/reports
+            ${{ steps.detect_project.outputs.project_dir }}/build/reports
           retention-days: 7
           if-no-files-found: ignore
 
@@ -200,23 +250,33 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
-      - name: Detect Android application module
-        id: detect_module
+      - name: Detect Android Gradle project root and module
+        id: detect_project
         run: |
           set -euo pipefail
-          if [ ! -f "settings.gradle.kts" ] && [ ! -f "settings.gradle" ]; then
-            echo "::error::Bu depo bir Gradle projesi değil (settings.gradle(.kts) bulunamadı)."
-            exit 1
+          SETTINGS_FILE=""
+          if [ -f "settings.gradle.kts" ]; then
+            SETTINGS_FILE="./settings.gradle.kts"
+          elif [ -f "settings.gradle" ]; then
+            SETTINGS_FILE="./settings.gradle"
+          else
+            SETTINGS_FILE=$(find . -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -not -path "./.gradle/*" -not -path "*/build/*" | sort | head -n 1 || true)
           fi
-          if [ ! -f "gradlew" ]; then
-            echo "::error::Gradle Wrapper (gradlew) proje kök dizininde bulunamadı."
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::Bu depo bir Android Gradle projesi değil (settings.gradle veya settings.gradle.kts bulunamadı)."
             exit 1
           fi
 
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          if [ "$PROJECT_DIR" != "." ]; then
+            PROJECT_DIR="${PROJECT_DIR#./}"
+          fi
+
           MODULE_BUILD_FILE=""
-          CANDIDATE_FILES=$(find . -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -not -path "./.gradle/*" -not -path "*/build/*" | sort)
+          CANDIDATE_FILES=$(find "$PROJECT_DIR" -maxdepth 3 \( -name "build.gradle.kts" -o -name "build.gradle" \) -not -path "*/.gradle/*" -not -path "*/build/*" | sort)
           for f in $CANDIDATE_FILES; do
-            if [ "$f" = "./build.gradle.kts" ] || [ "$f" = "./build.gradle" ]; then
+            if [ "$f" = "${PROJECT_DIR}/build.gradle.kts" ] || [ "$f" = "${PROJECT_DIR}/build.gradle" ]; then
               continue
             fi
             if grep -qE "com\.android\.application|libs\.plugins\.android\.application" "$f" && \
@@ -231,9 +291,30 @@ jobs:
             exit 1
           fi
 
-          MODULE_DIR=$(dirname "$MODULE_BUILD_FILE" | sed 's|^\./||')
+          MODULE_REL_DIR=$(dirname "$MODULE_BUILD_FILE")
+          if [ "$PROJECT_DIR" = "." ]; then
+            MODULE_DIR="${MODULE_REL_DIR#./}"
+            MODULE_REPO_PATH="$MODULE_DIR"
+          else
+            MODULE_DIR="${MODULE_REL_DIR#${PROJECT_DIR}/}"
+            MODULE_REPO_PATH="${PROJECT_DIR}/${MODULE_DIR}"
+          fi
+          GRADLE_MODULE=":$(echo "$MODULE_DIR" | tr '/' ':')"
+
+          WRAPPER_PROPS="${PROJECT_DIR}/gradle/wrapper/gradle-wrapper.properties"
+          GRADLE_VERSION="9.3.1"
+          if [ -f "$WRAPPER_PROPS" ]; then
+            DETECTED_VER=$(grep -E '^distributionUrl=' "$WRAPPER_PROPS" | sed -E 's/.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/' | head -n 1 || true)
+            if [ -n "$DETECTED_VER" ]; then
+              GRADLE_VERSION="$DETECTED_VER"
+            fi
+          fi
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
           echo "module_dir=$MODULE_DIR" >> "$GITHUB_OUTPUT"
-          echo "gradle_module=:$MODULE_DIR" >> "$GITHUB_OUTPUT"
+          echo "module_repo_path=$MODULE_REPO_PATH" >> "$GITHUB_OUTPUT"
+          echo "gradle_module=$GRADLE_MODULE" >> "$GITHUB_OUTPUT"
+          echo "gradle_version=$GRADLE_VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Validate Required Release Signing Secrets
         env:
@@ -264,7 +345,7 @@ jobs:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           set -euo pipefail
-          TARGET_PATH="${{ steps.detect_module.outputs.module_dir }}/google-services.json"
+          TARGET_PATH="${{ steps.detect_project.outputs.module_repo_path }}/google-services.json"
           if [ -f "$TARGET_PATH" ]; then
             echo "Mevcut $TARGET_PATH kullanılıyor."
           elif [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
@@ -295,6 +376,7 @@ jobs:
       - name: Setup Gradle & Cache
         uses: gradle/actions/setup-gradle@v6
         with:
+          gradle-version: ${{ steps.detect_project.outputs.gradle_version }}
           cache-provider: basic
 
       - name: Prepare Release Keystore & Compute Version
@@ -331,29 +413,41 @@ jobs:
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "Release Sürümü: v${VERSION_NAME} (versionCode=${VERSION_CODE})"
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      - name: Ensure Gradle Wrapper and Execute Permissions
+        working-directory: ${{ steps.detect_project.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+          GRADLE_VER="${{ steps.detect_project.outputs.gradle_version }}"
+          if [ -f "gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x gradlew
+          else
+            echo "::warning::Repoda gradlew veya gradle-wrapper.jar eksik; Gradle ${GRADLE_VER} ile wrapper oluşturuluyor."
+            gradle wrapper --gradle-version "$GRADLE_VER"
+            chmod +x gradlew
+          fi
 
       - name: Run Unit Tests Before Release
-        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:testDebugUnitTest" --stacktrace
+        working-directory: ${{ steps.detect_project.outputs.project_dir }}
+        run: ./gradlew "${{ steps.detect_project.outputs.gradle_module }}:testDebugUnitTest" --stacktrace
 
       - name: Build Signed Release APK
+        working-directory: ${{ steps.detect_project.outputs.project_dir }}
         env:
           KEYSTORE_PATH: ${{ steps.release_meta.outputs.keystore_path }}
           STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           VEYRA_VERSION_CODE: ${{ steps.release_meta.outputs.version_code }}
           VEYRA_VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
-        run: ./gradlew "${{ steps.detect_module.outputs.gradle_module }}:assembleRelease" --stacktrace
+        run: ./gradlew "${{ steps.detect_project.outputs.gradle_module }}:assembleRelease" --stacktrace
 
       - name: Verify Release APK Signature & Compute SHA-256
         id: release_apk
         run: |
           set -euo pipefail
-          MODULE_DIR="${{ steps.detect_module.outputs.module_dir }}"
-          RAW_APK=$(find "${MODULE_DIR}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
+          MODULE_REPO_PATH="${{ steps.detect_project.outputs.module_repo_path }}"
+          RAW_APK=$(find "${MODULE_REPO_PATH}/build/outputs/apk/release" -maxdepth 2 -name "*.apk" ! -name "*-unsigned.apk" | head -n 1 || true)
           if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
-            echo "::error::İmzalı Release APK ${MODULE_DIR}/build/outputs/apk/release altında bulunamadı."
+            echo "::error::İmzalı Release APK ${MODULE_REPO_PATH}/build/outputs/apk/release altında bulunamadı."
             exit 1
           fi
 
@@ -362,7 +456,7 @@ jobs:
             "$APKSIGNER" verify --print-certs "$RAW_APK"
           fi
 
-          RELEASE_APK="${MODULE_DIR}/build/outputs/apk/release/VEYRA-${GITHUB_REF_NAME}-release.apk"
+          RELEASE_APK="${MODULE_REPO_PATH}/build/outputs/apk/release/VEYRA-${GITHUB_REF_NAME}-release.apk"
           cp "$RAW_APK" "$RELEASE_APK"
           SHA256=$(sha256sum "$RELEASE_APK" | awk '{print $1}')
 
@@ -409,7 +503,7 @@ jobs:
         with:
           name: VEYRA-Release-Error-Reports
           path: |
-            ${{ steps.detect_module.outputs.module_dir }}/build/reports
-            build/reports
+            ${{ steps.detect_project.outputs.module_repo_path }}/build/reports
+            ${{ steps.detect_project.outputs.project_dir }}/build/reports
           retention-days: 7
           if-no-files-found: ignore
